@@ -37,6 +37,37 @@ test('list rendering filters by title, id and tag', () => {
   assert.ok(renderList([]).includes('还是空的'));
 });
 
+test('multi-word filters match when every word is present (AND), not only the exact phrase', () => {
+  const items = [item({ id: 'weekly-report', title: '事实周报', tags: ['周报', '写作'] }), item({ id: 'review', title: '代码审查', tags: ['工程'] })];
+  const hit = renderList(items, '周报 写作');
+  assert.ok(hit.includes('事实周报'), hit);
+  assert.ok(!hit.includes('代码审查'), 'all words required');
+  assert.ok(renderList(items, '周报 不存在的词').startsWith('没有匹配'));
+});
+
+test('--hot ties on usedCount break by lastUsedAt then importedAt (newest first)', () => {
+  const latest = item({ id: 'latest', importedAt: '2026-01-01T00:00:00.000Z', usedCount: 2, lastUsedAt: '2026-06-01T00:00:00.000Z' });
+  const middle = item({ id: 'middle', importedAt: '2026-01-01T00:00:00.000Z', usedCount: 2, lastUsedAt: '2026-05-01T00:00:00.000Z' });
+  const newerImport = item({ id: 'newer-import', importedAt: '2026-02-01T00:00:00.000Z', usedCount: 2 });
+  const olderImport = item({ id: 'older-import', importedAt: '2025-12-01T00:00:00.000Z', usedCount: 2 });
+  const hot = renderList([olderImport, middle, newerImport, latest], undefined, true);
+  assert.ok(hot.indexOf('latest') < hot.indexOf('middle'), hot);
+  assert.ok(hot.indexOf('middle') < hot.indexOf('newer-import'), hot);
+  assert.ok(hot.indexOf('newer-import') < hot.indexOf('older-import'), hot);
+});
+
+test('a record missing importedAt is kept (normalized to the epoch) instead of dropped', () => {
+  const { importedAt: _drop, ...withoutStamp } = item({ id: 'legacy' });
+  const parsed = parseLibraryLine(JSON.stringify(withoutStamp));
+  assert.ok(parsed, 'legacy line still parses');
+  assert.equal(parsed!.id, 'legacy');
+  assert.equal(parsed!.importedAt, new Date(0).toISOString());
+  const bad = parseLibraryLine(JSON.stringify({ ...withoutStamp, importedAt: 'not-a-date' }));
+  assert.equal(bad!.importedAt, new Date(0).toISOString());
+  // a plain junk line is still skipped
+  assert.equal(parseLibrary(JSON.stringify(withoutStamp)).skipped, 0);
+});
+
 test('matchItem: exact, unique prefix, ambiguous, missing', () => {
   const items = [item({ id: 'anti-ai' }), item({ id: 'anti-ai-v2' }), item({ id: 'hook' })];
   assert.equal(matchItem(items, 'hook'), items[2]);

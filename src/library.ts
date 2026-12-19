@@ -72,7 +72,9 @@ export function parseLibraryLine(line: string): PromptItem | null {
   if (record.v !== 1) return null;
   if (typeof record.id !== 'string' || typeof record.title !== 'string' || typeof record.body !== 'string') return null;
   if (!Array.isArray(record.tags)) return null;
-  if (typeof record.importedAt !== 'string') return null;
+  // missing or unparseable importedAt must not reject (and later erase) user
+  // data; older/hand-merged libraries get the epoch instead (sorts oldest)
+  if (typeof record.importedAt !== 'string' || !Number.isFinite(Date.parse(record.importedAt))) record.importedAt = new Date(0).toISOString();
   const item = value as unknown as PromptItem;
   if (item.usedCount !== undefined && (typeof item.usedCount !== 'number' || !Number.isInteger(item.usedCount) || item.usedCount < 0)) delete item.usedCount;
   if (item.lastUsedAt !== undefined && (typeof item.lastUsedAt !== 'string' || !Number.isFinite(Date.parse(item.lastUsedAt)))) delete item.lastUsedAt;
@@ -100,11 +102,22 @@ export interface ListedPrompt {
 /** `/pv list --hot` orders by the usage tally instead of library order. */
 export function renderList(items: PromptItem[], filter?: string, hot = false): string {
   const needle = filter?.trim().toLowerCase();
-  const visible = needle
-    ? items.filter((item) => `${item.title}\u0000${item.id}\u0000${item.tags.join(',')}`.toLowerCase().includes(needle))
+  // multi-word filters (`/pv 周报 事实`) match when every word is present
+  // (title/id/tags are joined first), instead of requiring the exact phrase
+  const tokens = needle ? needle.split(/\s+/).filter(Boolean) : [];
+  const visible = tokens.length
+    ? items.filter((item) => {
+        const hay = `${item.title}\u0000${item.id}\u0000${item.tags.join(',')}`.toLowerCase();
+        return tokens.every((token) => hay.includes(token));
+      })
     : items;
   if (!visible.length) return needle ? `没有匹配 "${filter}" 的提示词。` : '弹药库还是空的。/pv import <markdown> 先导入一批。';
-  const ordered = hot ? [...visible].sort((a, b) => (b.usedCount ?? 0) - (a.usedCount ?? 0)) : visible;
+  // `--hot` ties on usedCount break by lastUsedAt desc, then importedAt desc
+  const ordered = hot
+    ? [...visible].sort((a, b) => (b.usedCount ?? 0) - (a.usedCount ?? 0)
+        || String(b.lastUsedAt ?? '').localeCompare(String(a.lastUsedAt ?? ''))
+        || String(b.importedAt ?? '').localeCompare(String(a.importedAt ?? '')))
+    : visible;
   const lines = ordered.map((item) => {
     const uses = item.usedCount ? ` · 用${item.usedCount}次` : '';
     return `  ${item.id.padEnd(28)} ${item.title}${item.tags.length ? `  [${item.tags.join(', ')}]` : ''} · ${item.body.length} 字${uses}`;

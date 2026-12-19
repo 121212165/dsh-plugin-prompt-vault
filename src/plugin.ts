@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { brandString } from '@deepseek-ai/dsh-brand';
 
-import { importMarkdown, markUsed, parseLibrary, renderList, renderBody, matchItem, slugify, type PromptItem } from './library.ts';
+import { importMarkdown, markUsed, parseLibrary, parseLibraryLine, renderList, renderBody, matchItem, slugify, type PromptItem } from './library.ts';
 
 export const name = 'prompt-vault';
 export const inject = ['commands', 'llm', 'agents', 'tools'];
@@ -35,12 +35,30 @@ export function expandHome(path: string): string {
   return path.startsWith('~') ? join(homedir(), path.slice(1)) : path;
 }
 
-export const LOCK_TIMEOUT_MS = 400;
+export const LOCK_TIMEOUT_MS = 4000;
 export const LOCK_STALE_MS = 5000;
 
+/** Read the library, retrying briefly if it is transiently missing.
+ * On Windows a concurrent temp+rename makes the path vanish for a few ms; a
+ * reader that hits that window must not fail with ENOENT. */
+function readTextRetry(path: string): string {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return readFileSync(path, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' && attempt < 5) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 /** Exclusive-create advisory lock, the pinboard family's mutate pattern: spin
- * until the deadline, take over a stale older than LOCK_STALE_MS, degrade to
- * an unlocked write when busy. */
+ * until the deadline, take over a stale older than LOCK_STALE_MS. Never
+ * "proceed unlocked" — a lock that cannot be acquired or cannot be created
+ * fails the operation instead of silently losing other writers' data. */
 export function acquireLock(lockPath: string): boolean {
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   for (;;) {
@@ -48,14 +66,14 @@ export function acquireLock(lockPath: string): boolean {
       closeSync(openSync(lockPath, 'wx'));
       return true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return true;
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       if (Date.now() >= deadline) return false;
       try {
         if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) unlinkSync(lockPath);
       } catch {
         // vanished or lost the takeover race — retry the create instead
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
     }
   }
 }
@@ -78,8 +96,12 @@ export class LibraryStore {
   }
 
   load(): PromptItem[] {
-    if (!existsSync(this.path)) return [];
-    return parseLibrary(readFileSync(this.path, 'utf8')).items;
+    try {
+      return parseLibrary(readTextRetry(this.path)).items;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return [];
+      throw error;
+    }
   }
 
   save(items: PromptItem[]): void {
@@ -87,24 +109,50 @@ export class LibraryStore {
     // lastIndexOf(sep) would produce '' and crash mkdirSync.
     const dir = dirname(this.path);
     mkdirSync(dir, { recursive: true });
+    const lines = items.map((item) => JSON.stringify(item));
+    // lines that fail to parse are still the user's data: append them verbatim
+    // (byte-identical lines deduped) instead of dropping them on rewrite
+    let existing: string | undefined;
+    try {
+      existing = readTextRetry(this.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw error;
+    }
+    if (existing !== undefined) {
+      const known = new Set(lines);
+      for (const raw of existing.split(/\r?\n/)) {
+        if (!raw.trim() || known.has(raw) || parseLibraryLine(raw)) continue;
+        known.add(raw);
+        lines.push(raw);
+      }
+    }
     // temp+rename: a crash or a concurrent reader never sees a torn library
     const tmp = join(dir, `.library-${process.pid}-${Date.now()}.tmp`);
-    writeFileSync(tmp, items.map((item) => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+    writeFileSync(tmp, lines.join('\n') + '\n', 'utf8');
     renameSync(tmp, this.path);
+  }
+
+  /** Unparseable-line count, so the UI can warn instead of hiding the loss. */
+  skippedCount(): number {
+    try {
+      return parseLibrary(readTextRetry(this.path)).skipped;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return 0;
+      throw error;
+    }
   }
 
   /** The one write path: load-modify-write under the advisory lock, per family
    * convention (pinboard FactStore/PinStore), so concurrent processes each
-   * keep their line. */
+   * keep their line. A busy lock fails the call — no unlocked write. */
   mutate<T>(fn: (view: { load(): PromptItem[]; save(items: PromptItem[]): void }) => T): T {
     mkdirSync(dirname(this.path), { recursive: true });
     const lockPath = `${this.path}.lock`;
-    const locked = acquireLock(lockPath);
-    if (!locked) this.warn?.('prompt-vault lock busy — saved without lock');
+    if (!acquireLock(lockPath)) throw new Error(`prompt-vault: library is locked (${lockPath}) — change was NOT saved, please retry`);
     try {
       return fn({ load: () => this.load(), save: (items) => this.save(items) });
     } finally {
-      if (locked) releaseLock(lockPath);
+      releaseLock(lockPath);
     }
   }
 }
@@ -139,25 +187,39 @@ export function apply(ctx: Context, config: Config): void {
     name: 'pv',
     description: '提示词弹药库：/pv [过滤词] 列表（加 --hot 按使用热度排序） · /pv show <id> · /pv send <id> · /pv import <markdown文件>',
     input: { hint: '[过滤词|--hot|show <id>|send <id>|import <file>]' },
-    handler: ({ rawInput }) => {
+    handler: ({ rawInput, agent: invokingAgent }) => {
       const input = String(rawInput ?? '').trim();
       const hot = /\s--hot\b|^--hot\b/.test(input);
       const cleaned = input.replace(/\s--hot\b|^--hot\b/, '').trim();
       const [verb, ...rest] = cleaned.split(/\s+/);
       const argument = rest.join(' ');
-      if (!verb || verb === 'list') return { kind: 'success', text: renderList(items(), verb === 'list' && argument ? argument : cleaned && verb !== 'list' ? cleaned : undefined, hot) };
+      // `/pv 周报` used to fail with 「看不懂 "周报"」. Anything that is not a
+      // known verb is a list filter, exactly as the command contract says.
+      const KNOWN = new Set(['list', 'show', 'send', 'import', 'tag']);
+      if (!verb || verb === 'list' || !KNOWN.has(verb)) {
+        const filter = verb === 'list' ? (argument || undefined) : (cleaned || undefined);
+        // surface unparseable lines instead of silently skipping them
+        const list = renderList(items(), filter, hot);
+        const skipped = store.skippedCount();
+        return { kind: 'success', text: skipped ? `${list}\n⚠ ${skipped} 行无法解析，已原样保留（修好再操作，保存不会再抹掉）` : list };
+      }
       if (verb === 'show') {
+        // empty target used to give 「没有叫  的提示词。」
+        if (!argument) return { kind: 'error', text: '用法：/pv show <id>（先 /pv 看列表）' };
         const match = matchItem(items(), argument);
         if (match === 'missing') return { kind: 'error', text: `没有叫 ${argument} 的提示词。/pv 先看列表。` };
         if (match === 'ambiguous') return { kind: 'error', text: `"${argument}" 匹配到多条，用更完整的 id。` };
         return { kind: 'success', text: renderBody(match) };
       }
       if (verb === 'send') {
+        if (!argument) return { kind: 'error', text: '用法：/pv send <id>（先 /pv 看列表）' };
         const match = matchItem(items(), argument);
         if (match === 'missing') return { kind: 'error', text: `没有叫 ${argument} 的提示词。` };
         if (match === 'ambiguous') return { kind: 'error', text: `"${argument}" 匹配到多条，用更完整的 id。` };
+        // the invocation already names the exact receiving agent; prefer it over
+        // a global session lookup, which sent templates to the oldest session
         const session = ctx.agents?.get?.(brandString<never>('client-session' as never)) ?? undefined;
-        const agent = (ctx.agents?.list?.() ?? [])[0] ?? session;
+        const agent = invokingAgent ?? session ?? (ctx.agents?.list?.() ?? [])[0];
         if (!agent) return { kind: 'error', text: '当前没有活跃会话可以注入。' };
         agent.followup(
           createUserMessage({
@@ -172,33 +234,52 @@ export function apply(ctx: Context, config: Config): void {
           }),
         );
         store.mutate((view) => view.save(markUsed(view.load(), match.id)));
-        return { kind: 'success', text: `已把 #${match.id}「${match.title}」作为用户消息注入当前会话（使用 +1）。` };
+        return { kind: 'success', text: `已把 #${match.id}「${match.title}」作为用户消息注入会话 ${(agent as { session?: { id?: string } }).session?.id ?? '(未知会话)'}（使用 +1）。` };
       }
       if (verb === 'import') {
         const file = expandHome(argument);
+        if (!argument) return { kind: 'error', text: '用法：/pv import <markdown文件>' };
         if (!existsSync(file)) return { kind: 'error', text: `文件不存在: ${file}` };
+        // a directory path used to crash with an uncaught EISDIR
+        if (statSync(file).isDirectory()) return { kind: 'error', text: `${file} 是文件夹，请给一个 .md 文件路径（如 /pv import ./prompts.md）。` };
         const used = new Set(items().map((item) => item.id));
         const result = importMarkdown(readFileSync(file, 'utf8'), used);
         if (!result.items.length) return { kind: 'error', text: `没有解析出 "## 标题 + 正文" 的块（跳过 ${result.skippedHeadings} 个）。` };
         const now = new Date().toISOString();
+        // id-only dedup let the same document be imported over and over; skip
+        // identical title+body too
+        let added = 0;
+        let duplicates = 0;
         store.mutate((view) => {
           const onDisk = view.load();
           const used = new Set(onDisk.map((item) => item.id));
+          const seen = new Set(onDisk.map((item) => `${item.title}\u0000${item.body}`));
           for (const item of result.items) {
-            if (used.has(item.id)) continue;
+            const key = `${item.title}\u0000${item.body}`;
+            if (used.has(item.id) || seen.has(key)) {
+              duplicates++;
+              continue;
+            }
             onDisk.push({ v: 1, ...item, importedAt: now });
             used.add(item.id);
+            seen.add(key);
+            added++;
           }
           view.save(onDisk);
         });
-        return { kind: 'success', text: `导入 ${result.items.length} 条（跳过 ${result.skippedHeadings} 个空块），弹药库共 ${items().length} 条。` };
+        return { kind: 'success', text: `导入 ${added} 条（重复跳过 ${duplicates} 条 · 空块 ${result.skippedHeadings} 个），弹药库共 ${items().length} 条。` };
       }
       if (verb === 'tag') {
         const [id, ...tags] = rest;
+        // no id gave 「定位不到 undefined」; no tags was a silent no-op
+        if (!id) return { kind: 'error', text: '用法：/pv tag <id> <标签...>（如 /pv tag 周报生成 周报）' };
+        const cleanTags = tags.map((tag) => tag.replace(/^#+/, '')).filter(Boolean);
+        if (!cleanTags.length) return { kind: 'error', text: `用法：/pv tag <id> <标签...>：至少给一个标签（如 /pv tag ${id} 周报）。` };
         const library = items();
-        const match = matchItem(library, id ?? '');
-        if (match === 'missing' || match === 'ambiguous') return { kind: 'error', text: `定位不到 ${id}` };
-        const fresh = [...new Set([...match.tags, ...tags.map((tag) => tag.replace(/^#/, ''))])];
+        const match = matchItem(library, id);
+        if (match === 'missing') return { kind: 'error', text: `定位不到 ${id}：没有匹配的提示词，/pv 看列表。` };
+        if (match === 'ambiguous') return { kind: 'error', text: `"${id}" 匹配到多条，用更完整的 id。` };
+        const fresh = [...new Set([...match.tags, ...cleanTags])];
         store.mutate((view) => view.save(view.load().map((item) => (item.id === match.id ? { ...item, tags: fresh } : item))));
         return { kind: 'success', text: renderBody({ ...match, tags: fresh }) };
       }
@@ -232,11 +313,34 @@ export function apply(ctx: Context, config: Config): void {
         if (!title || !body) return '标题或正文为空，未入库。各给一句 title 和 body。';
         const tags = [...new Set((args.tags ?? []).map((tag) => String(tag).replace(/^#/, '').trim()).filter(Boolean))];
         let id = '';
+        let outcome: { kind: 'added' | 'duplicate'; sameTitle: string | null; mergedTags: string[]; inheritedTags: string[]; item?: PromptItem } = { kind: 'added', sameTitle: null, mergedTags: [], inheritedTags: [] };
         store.mutate((view) => {
-          id = slugify(title, new Set(view.load().map((item) => item.id)));
-          view.save([...view.load(), { v: 1, id, title, tags, body, importedAt: new Date().toISOString() }]);
+          const library = view.load();
+          // an identical title+body is no longer stored again as `-2`; new tags
+          // on the exact same prompt are merged into the existing entry
+          const same = library.find((item) => item.title === title);
+          if (same && same.body === body) {
+            const added = tags.filter((tag) => !same.tags.includes(tag));
+            if (added.length) view.save(library.map((item) => (item.id === same.id ? { ...item, tags: [...same.tags, ...added] } : item)));
+            outcome = { kind: 'duplicate', item: same, sameTitle: same.id, mergedTags: added, inheritedTags: [] };
+            return;
+          }
+          // same-title/different-body save inherits the original entry's tags
+          // when the caller passed none (previously the `-2` had no tags)
+          const inheritedTags = tags.length === 0 && same?.tags?.length ? same.tags : [];
+          const finalTags = [...new Set([...tags, ...inheritedTags])];
+          id = slugify(title, new Set(library.map((item) => item.id)));
+          view.save([...library, { v: 1, id, title, tags: finalTags, body, importedAt: new Date().toISOString() }]);
+          outcome.sameTitle = same?.id ?? null;
+          outcome.inheritedTags = inheritedTags;
         });
-        return `已存档 #${id}「${title}」（取回用 prompt_get ${id}）`;
+        if (outcome.kind === 'duplicate') {
+          const merged = outcome.mergedTags.length ? `，已合并新标签 ${outcome.mergedTags.map((tag) => `#${tag}`).join(' ')}` : '';
+          return `已存在 #${outcome.item!.id}「${title}」（标题和正文都相同，未重复入库${merged}）`;
+        }
+        const inherit = outcome.inheritedTags.length ? `，已继承原条标签 ${outcome.inheritedTags.map((tag) => `#${tag}`).join(' ')}` : '';
+        const note = outcome.sameTitle ? `（已存在同名 #${outcome.sameTitle}，正文不同，本条另存为 #${id}${inherit}）` : '';
+        return `已存档 #${id}「${title}」${note}（取回用 prompt_get ${id}）`;
       },
     }),
   );
@@ -263,6 +367,15 @@ export function apply(ctx: Context, config: Config): void {
         const match = matchItem(store.load(), String(args.id ?? ''));
         if (match === 'missing') return '没有这条提示词。用更完整的 id 或标题子串再取。';
         if (match === 'ambiguous') return '匹配到多条，用一个更长的唯一前缀。';
+        // taking a template via prompt_get also counts as a use, so `--hot`
+        // reflects what the model actually pulls, not only /pv send
+        try {
+          store.mutate((view) => view.save(markUsed(view.load(), match.id)));
+        } catch (error) {
+          // a busy/failed tally write must never block reading the template,
+          // but it must not vanish silently either
+          return `${renderBody(match)}\n\n（注：使用次数未能写入——${String((error as Error | undefined)?.message ?? error)}）`;
+        }
         return renderBody(match);
       },
     }),
