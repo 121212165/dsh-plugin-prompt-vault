@@ -21,12 +21,15 @@ export interface ImportResult {
 }
 
 export function slugify(title: string, used: Set<string>): string {
-  const base = title
+  let base = title
     .trim()
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 40) || 'prompt';
+    .slice(0, 40);
+  // do not split a UTF-16 surrogate pair at the 40-code-unit boundary
+  if (/[\uD800-\uDBFF]$/.test(base)) base = base.slice(0, -1);
+  base = base || 'prompt';
   let id = base;
   let counter = 2;
   while (used.has(id)) id = `${base}-${counter++}`;
@@ -72,6 +75,7 @@ export function parseLibraryLine(line: string): PromptItem | null {
   if (record.v !== 1) return null;
   if (typeof record.id !== 'string' || typeof record.title !== 'string' || typeof record.body !== 'string') return null;
   if (!Array.isArray(record.tags)) return null;
+  if (!record.tags.every((tag): tag is string => typeof tag === 'string' && tag.trim().length > 0)) return null;
   // missing or unparseable importedAt must not reject (and later erase) user
   // data; older/hand-merged libraries get the epoch instead (sorts oldest)
   if (typeof record.importedAt !== 'string' || !Number.isFinite(Date.parse(record.importedAt))) record.importedAt = new Date(0).toISOString();

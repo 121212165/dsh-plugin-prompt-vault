@@ -11,7 +11,7 @@ import type {} from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-tools';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { createUserMessage, type MessageSource } from '@deepseek-ai/dsh-llm';
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { brandString } from '@deepseek-ai/dsh-brand';
@@ -32,11 +32,48 @@ export const Config = Schema.object({
 });
 
 export function expandHome(path: string): string {
-  return path.startsWith('~') ? join(homedir(), path.slice(1)) : path;
+  if (path === '~') return homedir();
+  if (path.startsWith('~/') || path.startsWith('~\\')) return join(homedir(), path.slice(2));
+  return path;
 }
 
 export const LOCK_TIMEOUT_MS = 4000;
 export const LOCK_STALE_MS = 5000;
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isMissingEntry(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/** Validate that the library target is a file (or missing) and that no existing
+ * ancestor blocks directory creation. Throws readable errors instead of raw
+ * EISDIR/ENOTDIR/EEXIST leaking from fs calls. */
+function ensureUsableLibraryPath(filePath: string): void {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) throw new Error(`libraryPath 不是文件: ${filePath}`);
+    return;
+  } catch (error) {
+    if (!isMissingEntry(error)) throw error;
+  }
+  let dir = dirname(filePath);
+  for (;;) {
+    try {
+      const st = statSync(dir);
+      if (!st.isDirectory()) throw new Error(`libraryPath 路径被文件占用: ${dir}`);
+      return;
+    } catch (error) {
+      if (!isMissingEntry(error)) throw error;
+      const parent = dirname(dir);
+      if (parent === dir) return;
+      dir = parent;
+    }
+  }
+}
 
 /** Read the library, retrying briefly if it is transiently missing.
  * On Windows a concurrent temp+rename makes the path vanish for a few ms; a
@@ -97,6 +134,7 @@ export class LibraryStore {
 
   load(): PromptItem[] {
     try {
+      ensureUsableLibraryPath(this.path);
       return parseLibrary(readTextRetry(this.path)).items;
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return [];
@@ -108,7 +146,12 @@ export class LibraryStore {
     // dirname() handles both separators and relative filenames where a raw
     // lastIndexOf(sep) would produce '' and crash mkdirSync.
     const dir = dirname(this.path);
-    mkdirSync(dir, { recursive: true });
+    try {
+      mkdirSync(dir, { recursive: true });
+    } catch (error) {
+      throw new Error(`无法创建提示词库目录（${dir}）：${errorMessage(error)}`);
+    }
+    ensureUsableLibraryPath(this.path);
     const lines = items.map((item) => JSON.stringify(item));
     // lines that fail to parse are still the user's data: append them verbatim
     // (byte-identical lines deduped) instead of dropping them on rewrite
@@ -129,12 +172,22 @@ export class LibraryStore {
     // temp+rename: a crash or a concurrent reader never sees a torn library
     const tmp = join(dir, `.library-${process.pid}-${Date.now()}.tmp`);
     writeFileSync(tmp, lines.join('\n') + '\n', 'utf8');
-    renameSync(tmp, this.path);
+    try {
+      renameSync(tmp, this.path);
+    } catch (error) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // temp cleanup is best-effort; preserve the original failure
+      }
+      throw error;
+    }
   }
 
   /** Unparseable-line count, so the UI can warn instead of hiding the loss. */
   skippedCount(): number {
     try {
+      ensureUsableLibraryPath(this.path);
       return parseLibrary(readTextRetry(this.path)).skipped;
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return 0;
@@ -146,7 +199,13 @@ export class LibraryStore {
    * convention (pinboard FactStore/PinStore), so concurrent processes each
    * keep their line. A busy lock fails the call — no unlocked write. */
   mutate<T>(fn: (view: { load(): PromptItem[]; save(items: PromptItem[]): void }) => T): T {
-    mkdirSync(dirname(this.path), { recursive: true });
+    const dir = dirname(this.path);
+    try {
+      mkdirSync(dir, { recursive: true });
+    } catch (error) {
+      throw new Error(`无法创建提示词库目录（${dir}）：${errorMessage(error)}`);
+    }
+    ensureUsableLibraryPath(this.path);
     const lockPath = `${this.path}.lock`;
     if (!acquireLock(lockPath)) throw new Error(`prompt-vault: library is locked (${lockPath}) — change was NOT saved, please retry`);
     try {
@@ -164,8 +223,15 @@ export function apply(ctx: Context, config: Config): void {
   store.warn = (message) => log.warn(message);
 
   // Zero-config: an empty library seeds itself with the bundled starter set,
-  // so /pv list is never an empty screen on first run.
-  if (store.load().length === 0) {
+  // so /pv list is never an empty screen on first run. A blocked library path
+  // must not crash plugin activation; commands/tools surface the read error.
+  let seedNeeded = false;
+  try {
+    seedNeeded = store.load().length === 0;
+  } catch (error) {
+    log.warn(`library unavailable: ${errorMessage(error)}`);
+  }
+  if (seedNeeded) {
     try {
       const seedPath = new URL('../seed/seed-prompts.md', import.meta.url);
       const seedContent = readFileSync(seedPath, 'utf8');
@@ -188,6 +254,7 @@ export function apply(ctx: Context, config: Config): void {
     description: '提示词弹药库：/pv [过滤词] 列表（加 --hot 按使用热度排序） · /pv show <id> · /pv send <id> · /pv import <markdown文件>',
     input: { hint: '[过滤词|--hot|show <id>|send <id>|import <file>]' },
     handler: ({ rawInput, agent: invokingAgent }) => {
+      try {
       const input = String(rawInput ?? '').trim();
       const hot = /\s--hot\b|^--hot\b/.test(input);
       const cleaned = input.replace(/\s--hot\b|^--hot\b/, '').trim();
@@ -233,17 +300,28 @@ export function apply(ctx: Context, config: Config): void {
             source: { kind: `plugin:${name}`, form: 'notice', summary: match.title } as unknown as MessageSource,
           }),
         );
-        store.mutate((view) => view.save(markUsed(view.load(), match.id)));
-        return { kind: 'success', text: `已把 #${match.id}「${match.title}」作为用户消息注入会话 ${(agent as { session?: { id?: string } }).session?.id ?? '(未知会话)'}（使用 +1）。` };
+        let tallyNote = '';
+        try {
+          store.mutate((view) => view.save(markUsed(view.load(), match.id)));
+        } catch (error) {
+          // the message is already injected; never throw and invite a retry
+          tallyNote = `（注：使用次数未能写入——${errorMessage(error)}）`;
+        }
+        return { kind: 'success', text: `已把 #${match.id}「${match.title}」作为用户消息注入会话 ${(agent as { session?: { id?: string } }).session?.id ?? '(未知会话)'}${tallyNote || '（使用 +1）'}。` };
       }
       if (verb === 'import') {
         const file = expandHome(argument);
         if (!argument) return { kind: 'error', text: '用法：/pv import <markdown文件>' };
-        if (!existsSync(file)) return { kind: 'error', text: `文件不存在: ${file}` };
-        // a directory path used to crash with an uncaught EISDIR
-        if (statSync(file).isDirectory()) return { kind: 'error', text: `${file} 是文件夹，请给一个 .md 文件路径（如 /pv import ./prompts.md）。` };
+        let fileContent: string;
+        try {
+          if (statSync(file).isDirectory()) return { kind: 'error', text: `${file} 是文件夹，请给一个 .md 文件路径（如 /pv import ./prompts.md）。` };
+          fileContent = readFileSync(file, 'utf8');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return { kind: 'error', text: `文件不存在: ${file}` };
+          return { kind: 'error', text: `读取导入文件失败（${file}）：${errorMessage(error)}` };
+        }
         const used = new Set(items().map((item) => item.id));
-        const result = importMarkdown(readFileSync(file, 'utf8'), used);
+        const result = importMarkdown(fileContent, used);
         if (!result.items.length) return { kind: 'error', text: `没有解析出 "## 标题 + 正文" 的块（跳过 ${result.skippedHeadings} 个）。` };
         const now = new Date().toISOString();
         // id-only dedup let the same document be imported over and over; skip
@@ -284,6 +362,9 @@ export function apply(ctx: Context, config: Config): void {
         return { kind: 'success', text: renderBody({ ...match, tags: fresh }) };
       }
       return { kind: 'error', text: `看不懂 "${verb}"。用法：/pv [过滤词] · show <id> · send <id> · import <file> · tag <id> <tag...>` };
+      } catch (error) {
+        return { kind: 'error', text: `提示词库操作失败（libraryPath: ${store.path}）：${errorMessage(error)}` };
+      }
     },
   });
 
@@ -314,26 +395,33 @@ export function apply(ctx: Context, config: Config): void {
         const tags = [...new Set((args.tags ?? []).map((tag) => String(tag).replace(/^#/, '').trim()).filter(Boolean))];
         let id = '';
         let outcome: { kind: 'added' | 'duplicate'; sameTitle: string | null; mergedTags: string[]; inheritedTags: string[]; item?: PromptItem } = { kind: 'added', sameTitle: null, mergedTags: [], inheritedTags: [] };
-        store.mutate((view) => {
-          const library = view.load();
-          // an identical title+body is no longer stored again as `-2`; new tags
-          // on the exact same prompt are merged into the existing entry
-          const same = library.find((item) => item.title === title);
-          if (same && same.body === body) {
-            const added = tags.filter((tag) => !same.tags.includes(tag));
-            if (added.length) view.save(library.map((item) => (item.id === same.id ? { ...item, tags: [...same.tags, ...added] } : item)));
-            outcome = { kind: 'duplicate', item: same, sameTitle: same.id, mergedTags: added, inheritedTags: [] };
-            return;
-          }
-          // same-title/different-body save inherits the original entry's tags
-          // when the caller passed none (previously the `-2` had no tags)
-          const inheritedTags = tags.length === 0 && same?.tags?.length ? same.tags : [];
-          const finalTags = [...new Set([...tags, ...inheritedTags])];
-          id = slugify(title, new Set(library.map((item) => item.id)));
-          view.save([...library, { v: 1, id, title, tags: finalTags, body, importedAt: new Date().toISOString() }]);
-          outcome.sameTitle = same?.id ?? null;
-          outcome.inheritedTags = inheritedTags;
-        });
+        try {
+          store.mutate((view) => {
+            const library = view.load();
+            // Match the exact title+body anywhere in the library, not only the
+            // first entry sharing the title: once a same-title variant (`-2`)
+            // exists, re-saving that variant must dedupe against `-2` instead
+            // of minting `-3`, `-4`, ...
+            const sameTitle = library.find((item) => item.title === title);
+            const exact = library.find((item) => item.title === title && item.body === body);
+            if (exact) {
+              const added = tags.filter((tag) => !exact.tags.includes(tag));
+              if (added.length) view.save(library.map((item) => (item.id === exact.id ? { ...item, tags: [...exact.tags, ...added] } : item)));
+              outcome = { kind: 'duplicate', item: exact, sameTitle: exact.id, mergedTags: added, inheritedTags: [] };
+              return;
+            }
+            // same-title/different-body save inherits the original entry's tags
+            // when the caller passed none (previously the `-2` had no tags)
+            const inheritedTags = tags.length === 0 && sameTitle?.tags?.length ? sameTitle.tags : [];
+            const finalTags = [...new Set([...tags, ...inheritedTags])];
+            id = slugify(title, new Set(library.map((item) => item.id)));
+            view.save([...library, { v: 1, id, title, tags: finalTags, body, importedAt: new Date().toISOString() }]);
+            outcome.sameTitle = sameTitle?.id ?? null;
+            outcome.inheritedTags = inheritedTags;
+          });
+        } catch (error) {
+          return `保存提示词失败（libraryPath: ${store.path}）：${errorMessage(error)}`;
+        }
         if (outcome.kind === 'duplicate') {
           const merged = outcome.mergedTags.length ? `，已合并新标签 ${outcome.mergedTags.map((tag) => `#${tag}`).join(' ')}` : '';
           return `已存在 #${outcome.item!.id}「${title}」（标题和正文都相同，未重复入库${merged}）`;
@@ -364,7 +452,13 @@ export function apply(ctx: Context, config: Config): void {
         rawInput: value,
       }),
       async execute(args) {
-        const match = matchItem(store.load(), String(args.id ?? ''));
+        let library: PromptItem[];
+        try {
+          library = store.load();
+        } catch (error) {
+          return `读取提示词库失败（libraryPath: ${store.path}）：${errorMessage(error)}`;
+        }
+        const match = matchItem(library, String(args.id ?? ''));
         if (match === 'missing') return '没有这条提示词。用更完整的 id 或标题子串再取。';
         if (match === 'ambiguous') return '匹配到多条，用一个更长的唯一前缀。';
         // taking a template via prompt_get also counts as a use, so `--hot`
@@ -374,7 +468,7 @@ export function apply(ctx: Context, config: Config): void {
         } catch (error) {
           // a busy/failed tally write must never block reading the template,
           // but it must not vanish silently either
-          return `${renderBody(match)}\n\n（注：使用次数未能写入——${String((error as Error | undefined)?.message ?? error)}）`;
+          return `${renderBody(match)}\n\n（注：使用次数未能写入——${errorMessage(error)}）`;
         }
         return renderBody(match);
       },
